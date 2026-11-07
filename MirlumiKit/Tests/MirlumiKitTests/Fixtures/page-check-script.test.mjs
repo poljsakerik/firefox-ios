@@ -55,8 +55,11 @@ function fixture(loading = false) {
     },
     addEventListener(name, callback) { events[name] = callback; }
   };
+  const location = { href: 'https://example.com/' };
+  const listeners = {};
   const context = {
-    document, location: { href: 'https://example.com/' }, addEventListener() {},
+    document, location,
+    addEventListener(type, listener) { (listeners[type] ??= []).push(listener); },
     setTimeout(callback, delay) { timers.set(++nextTimer, { callback, delay }); return nextTimer; },
     clearTimeout(id) { timers.delete(id); },
     requestAnimationFrame(callback) { frames.set(++nextFrame, callback); return nextFrame; },
@@ -70,6 +73,13 @@ function fixture(loading = false) {
       readPage() { reads += 1; return { ...page }; },
       pageState(address, value) { return { address, ...value }; },
       changedEnough(a, b) { return JSON.stringify(a) !== JSON.stringify(b); },
+      // A body starting "small:" stands for a smaller change of text, checked in view; other new text replaces the page.
+      changeKind(a, b) {
+        if (!a) return 'hide';
+        if (a.body !== b.body || a.title !== b.title) return b.body.startsWith('small:') ? 'check' : 'hide';
+        return a.address !== b.address ? 'check' : 'none';
+      },
+      TYPING_MS: 1000,
       textAdded() { return 0; },
       attributeText(records) {
         return [...new Set(records.map(r => r.target))].reduce((n, t) => n + (t.textContent || '').length, 0);
@@ -101,6 +111,12 @@ function fixture(loading = false) {
     root,
     inline,
     setPage(value) { page = { ...page, body: value }; },
+    setAddress(value) { location.href = value; },
+    type() { listeners.keydown.forEach((listener) => listener({ isTrusted: true })); },
+    fail(index) {
+      const request = requests[index];
+      request.resolve({ verdict: 'failed', revision: request.message.revision });
+    },
     mutate(target = root, type = 'attributes') {
       observer.callback([{ type, target, addedNodes: [], removedNodes: [] }]);
     },
@@ -355,4 +371,90 @@ test('every message names its frame by a token the frame picked, different in ea
   first.setPage('risky '.repeat(200));
   first.mutate();
   assert.equal(first.hiddenMessages[0].frame, token);
+});
+
+test('a new address alone keeps the page in view, and is checked there once the changes pause', async () => {
+  const f = fixture();
+  await flush();
+  await clear(f, 0);
+  f.setAddress('https://example.com/?search=jap');
+  f.mutate({ textContent: 'x' }, 'characterData');
+  assert.equal(f.hidden(), false);
+  assert.equal(f.hiddenMessages.length, 0);
+  f.fire(400);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[1].message.inView, true);
+  assert.equal(f.requests[1].message.mayFail, true);
+  assert.equal(f.requests[1].message.address, 'https://example.com/?search=jap');
+  assert.equal(f.hidden(), false);
+  await clear(f, 1);
+  assert.equal(f.hidden(), false);
+  f.mutate({ textContent: 'x' }, 'characterData');
+  f.fire(300);
+  assert.equal(f.requests.length, 2);
+});
+
+test('a smaller change of text is checked in view', async () => {
+  const f = fixture();
+  await flush();
+  await clear(f, 0);
+  f.setPage('small: casino');
+  f.mutate({ textContent: 'casino '.repeat(40) });
+  assert.equal(f.hidden(), false);
+  f.fire(400);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[1].message.inView, true);
+  assert.equal(f.hidden(), false);
+});
+
+test('a change that would hide the page is checked in view while the reader types', async () => {
+  const f = fixture();
+  await flush();
+  await clear(f, 0);
+  f.type();
+  f.setPage('suggestions for what was typed');
+  f.mutate({ textContent: 'suggestion '.repeat(40) });
+  assert.equal(f.hidden(), false);
+  assert.equal(f.hiddenMessages.length, 0);
+  f.fire(400);
+  assert.equal(f.requests[1].message.inView, true);
+});
+
+test('a failed check in view is tried twice more, then the page stays in view', async () => {
+  const f = fixture();
+  await flush();
+  await clear(f, 0);
+  f.setAddress('https://example.com/?search=a');
+  f.mutate({ textContent: 'x' }, 'characterData');
+  f.fire(400);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    assert.equal(f.requests.length, 1 + attempt);
+    assert.equal(f.requests[attempt].message.mayFail, true);
+    f.fail(attempt);
+    await flush();
+    assert.equal(f.hidden(), false);
+    if (attempt < 3) f.fire(500);
+  }
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.requests.length, 4);
+});
+
+test('a hidden recheck may fail twice, and its last try may not', async () => {
+  const f = fixture();
+  await flush();
+  assert.equal(f.requests[0].message.mayFail, false);
+  await clear(f, 0);
+  f.setPage('another page '.repeat(50));
+  f.mutate({ textContent: 'x'.repeat(250) });
+  assert.equal(f.hidden(), true);
+  f.fire(300);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    assert.equal(f.requests[attempt].message.inView, false);
+    assert.equal(f.requests[attempt].message.mayFail, true);
+    f.fail(attempt);
+    await flush();
+    assert.equal(f.hidden(), true);
+    f.fire(500);
+  }
+  assert.equal(f.requests[3].message.mayFail, false);
 });

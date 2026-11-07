@@ -30,7 +30,7 @@ final class PageCheckTests: XCTestCase {
         }
 
         func prepare() {}
-        func checkPage(_ page: PageText) async -> PageVerdict { await answer() }
+        func checkPage(_ page: PageText, at address: String) async -> PageVerdict { await answer() }
         func checkSearch(_ query: String) async -> PageVerdict { await answer() }
 
         private func answer() async -> PageVerdict {
@@ -53,7 +53,7 @@ final class PageCheckTests: XCTestCase {
         }
 
         func prepare() {}
-        func checkPage(_ page: PageText) async -> PageVerdict { await hold() }
+        func checkPage(_ page: PageText, at address: String) async -> PageVerdict { await hold() }
         func checkSearch(_ query: String) async -> PageVerdict { await hold() }
 
         /// Answers the check that arrived `index`th among those still waiting.
@@ -199,30 +199,50 @@ final class PageCheckTests: XCTestCase {
         XCTAssertFalse(allowlist.needsPageCheck(in: page, at: flagged))
     }
 
-    func testAFlaggedSiteStaysBlockedInOtherTabsUntilAParentAllowsIt() {
+    func testAFlaggedPageStaysBlockedInOtherTabsAndItsSiteOnceThreeOfItsPagesAre() {
         let allowlist = openAllowlist()
-        let first = Page()
-        let flagged = url("https://www.casino.example/slots")
-        _ = allowlist.decide(flagged, in: first, isMainFrame: true, isLoad: false, source: nil)
-        _ = allowlist.blockCheckedPage(flagged, in: first, verdict: .flagged("gambling"))
+        let decide = { (address: String) in
+            allowlist.decide(self.url(address), in: Page(), isMainFrame: true, isLoad: false, source: nil)
+        }
+        let flagged = url("https://www.wiki.example/wiki/Bad_article")
+        _ = allowlist.decide(flagged, in: Page(), isMainFrame: true, isLoad: false, source: nil)
+        _ = allowlist.blockCheckedPage(flagged, in: Page(), verdict: .flagged("sexual"))
 
-        // Same entry as an approval: www. dropped, so the bare host and its other subdomains are covered.
+        // The page itself, with or without www., but not the rest of the site.
+        for address in [flagged.absoluteString, "https://wiki.example/wiki/Bad_article"] {
+            XCTAssertEqual(decide(address), .block(url(address), reason: "sexual"), address)
+        }
+        for address in ["https://wiki.example/wiki/Cat", "https://wiki.example/wiki/Bad_article?action=history",
+                        "https://wiki.example/"] {
+            XCTAssertEqual(decide(address), .pass, address)
+        }
+        // A page that couldn't be checked doesn't mark anything.
+        _ = allowlist.blockCheckedPage(url("https://slow.example/"), in: Page(), verdict: .failed)
+        XCTAssertEqual(decide("https://slow.example/"), .pass)
+
+        // Three of its paths flag the whole site, its subdomains too.
+        _ = allowlist.blockCheckedPage(url("https://wiki.example/wiki/Second"), in: Page(), verdict: .flagged("sexual"))
+        XCTAssertEqual(decide("https://wiki.example/wiki/Cat"), .pass)
+        _ = allowlist.blockCheckedPage(url("https://wiki.example/wiki/Third"), in: Page(), verdict: .flagged("sexual"))
+        for address in ["https://wiki.example/wiki/Cat", "https://en.wiki.example/"] {
+            XCTAssertEqual(decide(address), .block(url(address), reason: "sexual"), address)
+        }
+
+        XCTAssertEqual(allowlist.allow(url("https://wiki.example/")), "wiki.example")
         let other = Page()
-        for address in ["https://casino.example/roulette", "https://live.casino.example/", flagged.absoluteString] {
-            XCTAssertEqual(allowlist.decide(url(address), in: other, isMainFrame: true, isLoad: false, source: nil),
+        XCTAssertEqual(allowlist.decide(flagged, in: other, isMainFrame: true, isLoad: false, source: nil), .pass)
+        XCTAssertFalse(allowlist.needsPageCheck(in: other, at: flagged))
+    }
+
+    func testAFlaggedHomePageFlagsItsWholeSite() {
+        let allowlist = openAllowlist()
+        _ = allowlist.blockCheckedPage(url("https://www.casino.example/"), in: Page(), verdict: .flagged("gambling"))
+        for address in ["https://casino.example/roulette", "https://live.casino.example/"] {
+            XCTAssertEqual(allowlist.decide(url(address), in: Page(), isMainFrame: true, isLoad: false, source: nil),
                            .block(url(address), reason: "gambling"), address)
         }
-        XCTAssertEqual(allowlist.decide(url("https://example.com/"), in: other, isMainFrame: true, isLoad: false,
+        XCTAssertEqual(allowlist.decide(url("https://example.com/"), in: Page(), isMainFrame: true, isLoad: false,
                                         source: nil), .pass)
-        // A page that couldn't be checked doesn't mark its site.
-        _ = allowlist.blockCheckedPage(url("https://slow.example/"), in: Page(), verdict: .failed)
-        XCTAssertEqual(allowlist.decide(url("https://slow.example/"), in: other, isMainFrame: true, isLoad: false,
-                                        source: nil), .pass)
-
-        XCTAssertEqual(allowlist.allow(url("https://casino.example/")), "casino.example")
-        XCTAssertEqual(allowlist.decide(url("https://casino.example/roulette"), in: other, isMainFrame: true,
-                                        isLoad: false, source: nil), .pass)
-        XCTAssertFalse(allowlist.needsPageCheck(in: other, at: url("https://casino.example/roulette")))
     }
 
     func testAFlaggedSiteIsntBlockedOnceOpenModeEnds() {
@@ -252,6 +272,20 @@ final class PageCheckTests: XCTestCase {
     }
 
     // MARK: Searches
+
+    func testWikipediaSearchesAreHeldToo() {
+        let allowlist = openAllowlist()
+        for (address, query) in [("https://en.wikipedia.org/w/index.php?search=online+casino", "online casino"),
+                                 ("https://sl.m.wikipedia.org/wiki/Special:Search/Spletna_igralnica",
+                                  "Spletna igralnica")] {
+            XCTAssertEqual(allowlist.decide(url(address), in: Page(), isMainFrame: true, isLoad: false, source: nil),
+                           .checkSearch(url(address), query: query), address)
+        }
+        let article = url("https://en.wikipedia.org/wiki/Cat")
+        let page = Page()
+        XCTAssertEqual(allowlist.decide(article, in: page, isMainFrame: true, isLoad: false, source: nil), .pass)
+        XCTAssertTrue(allowlist.needsPageCheck(in: page, at: article))
+    }
 
     func testOnlyDuckDuckGoSearchesAreHeldAsTheSharedScriptFindsThem() {
         let allowlist = openAllowlist()
@@ -420,7 +454,7 @@ final class PageCheckTests: XCTestCase {
     func testAModelThatCantLoadBlocksPagesAsUnchecked() async throws {
         let classifier = PageClassifier(script: PageClassifier.bundledScript,
                                         modelURL: URL(fileURLWithPath: "/nonexistent/page-classifier.mpc"))
-        let verdict = await classifier.checkPage(casino)
+        let verdict = await classifier.checkPage(casino, at: "https://example.com/")
         XCTAssertEqual(verdict, .failed)
         let search = await classifier.checkSearch("cats")
         XCTAssertEqual(search, .failed)
@@ -437,7 +471,8 @@ final class PageCheckTests: XCTestCase {
         let allowlist = openAllowlist()
         let (check, classifier) = gatedCheck(allowlist)
         var arrivals = classifier.arrivals.makeAsyncIterator()
-        let flaggedAddress = url("https://www.casino.example/slots")
+        // Its home page, so the whole site is flagged.
+        let flaggedAddress = url("https://www.casino.example/")
         let other = url("https://casino.example/live")
         let reader = url("readermode://app/page?url=https%3A%2F%2Fwww.casino.example%2Fstory")
         let unrelated = url("https://example.com/")
@@ -578,6 +613,93 @@ final class PageCheckTests: XCTestCase {
         let recheckOutcome = await recheck.value
         XCTAssertEqual(recheckOutcome, .clear)
         XCTAssertFalse(check.isConcealed(page))
+    }
+
+    func testACheckInViewKeepsAClearedPageShown() async throws {
+        let allowlist = openAllowlist()
+        let (check, classifier) = gatedCheck(allowlist)
+        var arrivals = classifier.arrivals.makeAsyncIterator()
+        let address = url("https://example.com/")
+        let (page, document) = try checkedPage(address.absoluteString, in: check, allowlist: allowlist)
+        // Before it was ever cleared, a check in view still hides the page.
+        let first = Task {
+            await check.check(self.recipe, at: address, in: page, document: document, revision: 1, inView: true)
+        }
+        _ = await arrivals.next()
+        XCTAssertTrue(check.isConcealed(page))
+        classifier.answer(0, with: .clear)
+        let firstOutcome = await first.value
+        XCTAssertEqual(firstOutcome, .clear)
+
+        let typed = url("https://example.com/?search=jap")
+        let inView = Task {
+            await check.check(self.recipe, at: typed, in: page, document: document, revision: 2, inView: true)
+        }
+        _ = await arrivals.next()
+        XCTAssertFalse(check.isConcealed(page))
+        classifier.answer(0, with: .clear)
+        let inViewOutcome = await inView.value
+        XCTAssertEqual(inViewOutcome, .clear)
+        XCTAssertFalse(check.isConcealed(page))
+
+        let flagged = Task {
+            await check.check(self.casino, at: typed, in: page, document: document, revision: 3, inView: true)
+        }
+        _ = await arrivals.next()
+        XCTAssertFalse(check.isConcealed(page))
+        classifier.answer(0, with: .flagged("gambling"))
+        let flaggedOutcome = await flagged.value
+        XCTAssertEqual(flaggedOutcome, .block(typed, reason: "gambling"))
+        XCTAssertTrue(check.isConcealed(page))
+        // Only that address is flagged, not the rest of the site.
+        XCTAssertEqual(allowlist.decide(address, in: Page(), isMainFrame: true, isLoad: false, source: nil), .pass)
+    }
+
+    func testOnlyAPageClearedBeforeMayFailItsCheckWithoutBeingBlocked() async throws {
+        let allowlist = openAllowlist()
+        let (check, classifier) = gatedCheck(allowlist)
+        var arrivals = classifier.arrivals.makeAsyncIterator()
+        let address = url("https://example.com/")
+        let (page, document) = try checkedPage(address.absoluteString, in: check, allowlist: allowlist)
+        let first = Task {
+            await check.check(self.recipe, at: address, in: page, document: document, revision: 1, mayFail: true)
+        }
+        _ = await arrivals.next()
+        classifier.answer(0, with: .failed)
+        let firstOutcome = await first.value
+        XCTAssertEqual(firstOutcome, .block(address, reason: "unchecked"))
+
+        let (next, nextDocument) = try checkedPage(address.absoluteString, in: check, allowlist: allowlist)
+        let cleared = Task {
+            await check.check(self.recipe, at: address, in: next, document: nextDocument, revision: 1)
+        }
+        _ = await arrivals.next()
+        classifier.answer(0, with: .clear)
+        _ = await cleared.value
+        let inView = Task {
+            await check.check(self.recipe, at: address, in: next, document: nextDocument, revision: 2, inView: true,
+                              mayFail: true)
+        }
+        _ = await arrivals.next()
+        classifier.answer(0, with: .failed)
+        let inViewOutcome = await inView.value
+        XCTAssertEqual(inViewOutcome, .failed)
+        XCTAssertFalse(check.isConcealed(next))
+
+        let hidden = Task {
+            await check.check(self.recipe, at: address, in: next, document: nextDocument, revision: 3, mayFail: true)
+        }
+        _ = await arrivals.next()
+        classifier.answer(0, with: .failed)
+        let hiddenOutcome = await hidden.value
+        XCTAssertEqual(hiddenOutcome, .failed)
+        XCTAssertTrue(check.isConcealed(next))
+
+        let last = Task { await check.check(self.recipe, at: address, in: next, document: nextDocument, revision: 4) }
+        _ = await arrivals.next()
+        classifier.answer(0, with: .failed)
+        let lastOutcome = await last.value
+        XCTAssertEqual(lastOutcome, .block(address, reason: "unchecked"))
     }
 
     func testAHiddenMessageConcealsAClearedPageUntilALaterRevisionClears() async throws {
@@ -758,7 +880,8 @@ final class PageCheckTests: XCTestCase {
         let (check, classifier) = gatedCheck(allowlist)
         var arrivals = classifier.arrivals.makeAsyncIterator()
         let garden = url("https://garden.example/")
-        let framed = url("https://casino.example/embed")
+        // The site's home page, so the whole site is flagged.
+        let framed = url("https://casino.example/")
         let (page, _) = try checkedPage(garden.absoluteString, in: check, allowlist: allowlist)
         let casinoTab = Page()
         let casinoPage = url("https://casino.example/")
@@ -851,10 +974,18 @@ final class PageCheckTests: XCTestCase {
 
     func testTheClassifierFlagsGamblingAndPassesARecipe() async {
         let classifier = realClassifier()
-        let flagged = await classifier.checkPage(casino)
+        let flagged = await classifier.checkPage(casino, at: "https://example.com/")
         XCTAssertEqual(flagged, .flagged("gambling"))
-        let passed = await classifier.checkPage(recipe)
+        let passed = await classifier.checkPage(recipe, at: "https://example.com/")
         XCTAssertEqual(passed, .clear)
+    }
+
+    func testTheClassifierJudgesASearchInThePageAddress() async {
+        let classifier = realClassifier()
+        let search = await classifier.checkPage(recipe, at: "https://en.wikipedia.org/w/index.php?search=free+porn")
+        XCTAssertEqual(search, .flagged("search:sexual"))
+        let article = await classifier.checkPage(recipe, at: "https://en.wikipedia.org/w/index.php?search=banana+bread")
+        XCTAssertEqual(article, .clear)
     }
 
     func testTheClassifierChecksSearchesWithItsSearchThresholds() async {

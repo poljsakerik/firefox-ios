@@ -30,7 +30,7 @@ final class PageCheckWebKitTests: XCTestCase {
         }
 
         func prepare() {}
-        func checkPage(_ page: PageText) async -> PageVerdict { await hold() }
+        func checkPage(_ page: PageText, at address: String) async -> PageVerdict { await hold() }
         func checkSearch(_ query: String) async -> PageVerdict { await hold() }
 
         func answerAll(with verdict: PageVerdict) {

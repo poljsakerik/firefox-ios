@@ -44,7 +44,9 @@ enum PageVerdict: Sendable, Equatable {
 /// What `PageCheck` and the navigation policy need from the classifier. Tests stand in for it.
 protocol PageClassifying: AnyObject, Sendable {
     func prepare()
-    func checkPage(_ page: PageText) async -> PageVerdict
+    /// Checks a page's text and, if `address` is a search's, the search too: a flagged search's label is
+    /// `search:<label>`.
+    func checkPage(_ page: PageText, at address: String) async -> PageVerdict
     func checkSearch(_ query: String) async -> PageVerdict
 }
 
@@ -81,8 +83,10 @@ final class PageClassifier: PageClassifying, @unchecked Sendable {
         await run { api, model in api.invokeMethod("checkSearch", withArguments: [model, query]) }
     }
 
-    func checkPage(_ page: PageText) async -> PageVerdict {
-        await run { api, model in api.invokeMethod("checkPage", withArguments: [model, page.dictionary]) }
+    func checkPage(_ page: PageText, at address: String) async -> PageVerdict {
+        await run { api, model in
+            api.invokeMethod("checkPageAt", withArguments: [model, page.dictionary, address])
+        }
     }
 
     private func run(_ check: @escaping @Sendable (JSValue, JSValue) -> JSValue?) async -> PageVerdict {

@@ -11,9 +11,12 @@ import WebKit
 /// the script sends the page's text once the document has loaded, and the classifier scores it. Only a clear verdict
 /// for the document's latest text shows it. A flagged page is replaced by the blocked page, from which a parent can
 /// allow the site; a check that fails or takes longer than `timeout` is replaced by the blocked page too, saying the
-/// page couldn't be checked. After a clear verdict the script keeps watching: when the address or enough of the text
-/// changes, as when a single page app moves on or an empty shell fills, it hides the page and asks again. Each ask
-/// carries the document and a revision, and an answer for an older one is ignored.
+/// page couldn't be checked. After a clear verdict the script keeps watching. When most of the text is replaced, as
+/// when a single page app moves on or an empty shell fills, it hides the page and asks again. A new address without a
+/// load, as when a search box writes what's typed into it, or a smaller change of text, is checked while the page stays
+/// in view, and so is a change that would hide it while the reader types. A check of a page that was cleared before
+/// may fail without blocking it, so the script can try again; it gives up in view, or asks for a hidden page's last
+/// try to block on failure. Each ask carries the document and a revision, and an answer for an older one is ignored.
 ///
 /// The script is only in web views while open mode is on, so allowlist mode's pages are never held. Frames aren't
 /// checked.
@@ -36,6 +39,8 @@ public final class PageCheck: NSObject {
         case stale
         /// A frame that was flagged, or couldn't be checked: it stays hidden by its own gate.
         case hideFrame
+        /// A check that may fail couldn't be done: the script tries again, or leaves the page in view.
+        case failed
     }
 
     /// The main frame's key among a page's frames. A frame's own key is its security origin and the token its
@@ -54,6 +59,8 @@ public final class PageCheck: NSObject {
         var url: URL
         /// Whether its latest revision was cleared, or it needed no check.
         var cleared: Bool
+        /// Whether a check cleared any of its revisions.
+        var everCleared = false
         /// The latest revision when the script last hid the page for a change: clearing it, or an earlier one, no
         /// longer shows the page.
         var hiddenRevision = 0
@@ -205,31 +212,45 @@ public final class PageCheck: NSObject {
     /// Checks revision `revision` of document `document` in frame `frame` of `page`, at `url`, whose text is `text`,
     /// or nil if the page couldn't be read. A main frame is hidden from view while it's checked, and shown only if
     /// this is still the latest revision of its document when the classifier clears it. A frame keeps its own gate
-    /// until then; `frameURL` is its address.
+    /// until then; `frameURL` is its address. With `inView`, a document whose latest revision was cleared stays in
+    /// view while it's checked. With `mayFail`, a document cleared before isn't blocked when the check fails.
     func check(_ text: PageText?,
                at url: URL,
                in page: AnyObject,
                document: Int,
                revision: Int,
                frame: String = PageCheck.mainFrame,
-               frameURL: URL? = nil) async -> Outcome {
+               frameURL: URL? = nil,
+               inView: Bool = false,
+               mayFail: Bool = false) async -> Outcome {
         let isMain = frame == Self.mainFrame
         guard allowlist.checksPages,
               let current = self.document(in: page, frame: frame), current.id == document, revision > current.revision
         else { return .stale }
+        let staysInView = inView && current.cleared && revision > current.hiddenRevision
         current.revision = revision
-        current.cleared = false
         if isMain {
             current.url = url
-            conceal(page, true)
+        }
+        if !staysInView {
+            current.cleared = false
+            if isMain {
+                conceal(page, true)
+            }
         }
         var verdict = PageVerdict.failed
         if let text {
             let classifier = classifier
-            verdict = await PageClassifier.first(within: timeout) { await classifier.checkPage(text) } ?? .failed
+            let address = (frameURL ?? url).absoluteString
+            verdict = await PageClassifier.first(within: timeout) {
+                await classifier.checkPage(text, at: address)
+            } ?? .failed
         }
         guard allowlist.checksPages, self.document(in: page, frame: frame) === current, current.revision == revision
         else { return .stale }
+        if case .failed = verdict, mayFail, current.everCleared {
+            return .failed
+        }
         if !isMain, let frameURL, Allowlist.isWebAddress(frameURL) {
             return frameOutcome(verdict, at: frameURL, in: page, frame: frame, document: current)
         }
@@ -243,6 +264,7 @@ public final class PageCheck: NSObject {
         else {
             guard revision > current.hiddenRevision else { return .stale }
             current.cleared = true
+            current.everCleared = true
             if isMain {
                 conceal(page, false)
             }
@@ -269,6 +291,7 @@ public final class PageCheck: NSObject {
         case .clear where !allowlist.isFlaggedFrame(frameURL):
             guard document.revision > document.hiddenRevision else { return .stale }
             document.cleared = true
+            document.everCleared = true
             return .clear
         case .flagged(let label):
             allowlist.flag(frameURL, label: label)
@@ -368,9 +391,11 @@ public final class PageCheck: NSObject {
     }
 
     /// Hides the document and asks whether it needs a check. If it does, sends its text once loaded, and shows it
-    /// only on a clear verdict for the latest revision. Then watches it: a batch of mutations that adds enough text,
-    /// or a new address, hides it before it's painted, and a recheck follows unless `changedEnough` says the page
-    /// hardly changed. Nothing here shows a page on a timeout or an error.
+    /// only on a clear verdict for the latest revision. Then watches it: a batch of mutations that replaces most of its
+    /// text hides it before it's painted, and a recheck follows. A new address or a smaller change, as `changeKind`
+    /// says, or a change while the reader types, is checked in view once the changes pause. A failed check of a page
+    /// cleared before is tried again; in view it then gives up, and a hidden page's last try blocks it if it fails.
+    /// Nothing here shows a page on a timeout or an error.
     private static let script = """
     (function () {
       "use strict";
@@ -489,13 +514,25 @@ public final class PageCheck: NSObject {
       const HIDE_AFTER_CHARS = 200;
       const SETTLE_MS = 300;
       const ATTRIBUTE_READ_MS = 100;
+      const IN_VIEW_MS = 400;
+      const IN_VIEW_MAX_MS = 1500;
+      const RETRIES = 2;
+      const RETRY_MS = 500;
       let documentId = 0;
       let revision = 0;
       let cleared = false;
+      let everCleared = false;
       let hiddenForChange = false;
       let sent = null;
+      let clearedState = null;
+      let seenAddress = null;
       let added = 0;
+      let retries = 0;
       let timer = 0;
+      let inViewTimer = 0;
+      let inViewDue = 0;
+      let retryTimer = 0;
+      let typedAt = -Infinity;
       let observer = null;
       let watching = false;
       let parsingTimer = 0;
@@ -511,6 +548,8 @@ public final class PageCheck: NSObject {
         clearTimeout(timer);
         clearTimeout(parsingTimer);
         clearTimeout(attributeTimer);
+        clearTimeout(inViewTimer);
+        clearTimeout(retryTimer);
         show();
       };
 
@@ -522,34 +561,119 @@ public final class PageCheck: NSObject {
         }
       };
 
-      const send = (page) => {
+      // How the page changed since it was last sent: "hide", "check" or "none". A change that would hide it is checked
+      // in view while the reader types, since what changes then is suggestions for what they type.
+      const kindOf = (page) => {
+        if (!page || !sent) {
+          return "hide";
+        }
+        const kind = text.changeKind(sent, text.pageState(location.href, page));
+        return kind === "hide" && Date.now() - typedAt < text.TYPING_MS ? "check" : kind;
+      };
+
+      // Sends the page for a check. `inView` keeps a cleared page in view meanwhile; otherwise it's hidden until it's
+      // cleared.
+      const send = (page, inView) => {
+        clearTimeout(inViewTimer);
+        inViewTimer = 0;
+        clearTimeout(retryTimer);
+        retryTimer = 0;
+        inView = inView === true && cleared && !gated && !hiddenForChange;
         revision += 1;
         const current = revision;
-        cleared = false;
-        hiddenForChange = false;
         added = 0;
-        hide();
+        if (!inView) {
+          cleared = false;
+          hiddenForChange = false;
+          hide();
+        }
         const address = location.href;
+        seenAddress = address;
         sent = page ? text.pageState(address, page) : null;
-        const message = { type: "page", frame: frameToken, document: documentId, revision: current, address, page };
+        const mayFail = everCleared && (inView || retries < RETRIES);
+        const message = {
+          type: "page", frame: frameToken, document: documentId, revision: current, address, page, inView, mayFail
+        };
         handler.postMessage(message).then(
           (reply) => {
-            if (stopped || !reply || reply.verdict !== "clear" || reply.revision !== current || current !== revision) {
+            if (stopped || !reply || reply.revision !== current || current !== revision) {
               return;
             }
-            hide();
+            if (reply.verdict === "failed") {
+              retry(inView);
+              return;
+            }
+            if (reply.verdict !== "clear") {
+              return;
+            }
+            retries = 0;
+            if (!inView) {
+              hide();
+            }
             const latest = read();
-            if (!latest || text.changedEnough(sent, text.pageState(location.href, latest))) {
-              send(latest);
+            const changedSince = !latest || text.changedEnough(sent, text.pageState(location.href, latest));
+            if (changedSince && !inView) {
+              send(latest, false);
               return;
             }
             cleared = true;
+            everCleared = true;
+            clearedState = sent;
             if (!hiddenForChange) {
               show();
+            }
+            if (changedSince) {
+              react(latest);
             }
           },
           () => {}
         );
+      };
+
+      // A check of a page cleared before failed. It's tried again; in view, after RETRIES tries, the page stays as it
+      // is until it changes again. A hidden page's last try isn't allowed to fail, so native blocks it if it does.
+      const retry = (inView) => {
+        if (inView && retries >= RETRIES) {
+          retries = 0;
+          sent = clearedState;
+          return;
+        }
+        retries += 1;
+        retryTimer = setTimeout(() => {
+          retryTimer = 0;
+          if (!stopped) {
+            send(read(), inView);
+          }
+        }, RETRY_MS);
+      };
+
+      // A check in view runs IN_VIEW_MS after the last change, and no later than IN_VIEW_MAX_MS after the first.
+      const scheduleInView = () => {
+        const now = Date.now();
+        if (inViewTimer) {
+          clearTimeout(inViewTimer);
+        } else {
+          inViewDue = now + IN_VIEW_MAX_MS;
+        }
+        inViewTimer = setTimeout(() => {
+          inViewTimer = 0;
+          if (!stopped && !timer) {
+            send(read(), true);
+          }
+        }, Math.max(0, Math.min(IN_VIEW_MS, inViewDue - now)));
+      };
+
+      // Acts on a change read before it's painted: a page mostly replaced is hidden now, and a smaller change, or a
+      // new address, is checked in view.
+      const react = (page) => {
+        seenAddress = location.href;
+        const kind = kindOf(page);
+        if (kind === "hide" || (kind === "check" && !cleared)) {
+          changed(true);
+        } else if (kind === "check") {
+          added = 0;
+          scheduleInView();
+        }
       };
 
       const settle = () => {
@@ -562,11 +686,16 @@ public final class PageCheck: NSObject {
         }
         const page = read();
         // Once native was told the page is hidden for a change, only a new check shows it, even if the text went back.
-        if (hiddenForChange || !page || text.changedEnough(sent, text.pageState(location.href, page))) {
-          send(page);
+        const kind = hiddenForChange ? "hide" : kindOf(page);
+        if (kind === "hide" || (kind === "check" && !cleared)) {
+          send(page, false);
           return;
         }
         added = 0;
+        if (kind === "check") {
+          scheduleInView();
+          return;
+        }
         hiddenForChange = false;
         if (cleared) {
           show();
@@ -601,10 +730,7 @@ public final class PageCheck: NSObject {
         if (stopped) {
           return;
         }
-        const page = read();
-        if (!page || !sent || text.changedEnough(sent, text.pageState(location.href, page))) {
-          changed(true);
-        }
+        react(read());
       };
 
       const attributeChanged = () => {
@@ -625,7 +751,7 @@ public final class PageCheck: NSObject {
         }
         watching = true;
         clearTimeout(parsingTimer);
-        send(read());
+        send(read(), false);
         observer = new MutationObserver((records) => {
           const theirs = records.filter((record) => {
             if (record.target === style) {
@@ -645,8 +771,14 @@ public final class PageCheck: NSObject {
           // An attribute change on elements holding real text is read at once, before paint, and hides the page only
           // if its text changed, so a class change on <html> or <body> doesn't blink. Small animated elements are read
           // on the throttle.
-          if (added >= HIDE_AFTER_CHARS || !sent || location.href !== sent.address) {
-            changed(true);
+          if (!sent || !cleared) {
+            if (added >= HIDE_AFTER_CHARS || !sent || location.href !== sent.address) {
+              changed(true);
+            } else {
+              changed(false);
+            }
+          } else if (added >= HIDE_AFTER_CHARS || location.href !== seenAddress) {
+            react(read());
           } else if (attributes.length > 0 && text.attributeText(attributes) >= HIDE_AFTER_CHARS) {
             clearTimeout(attributeTimer);
             attributeCheck();
@@ -658,8 +790,16 @@ public final class PageCheck: NSObject {
         });
         observer.observe(document.documentElement,
           { subtree: true, childList: true, characterData: true, attributes: true });
-        addEventListener("popstate", () => changed(true));
-        addEventListener("hashchange", () => changed(true));
+        for (const type of ["popstate", "hashchange"]) {
+          addEventListener(type, () => (cleared ? react(read()) : changed(true)));
+        }
+        for (const type of ["keydown", "input"]) {
+          addEventListener(type, (event) => {
+            if (event.isTrusted) {
+              typedAt = Date.now();
+            }
+          }, true);
+        }
       };
 
       const begin = () => handler.postMessage({ type: "start", frame: frameToken }).then(
@@ -672,8 +812,10 @@ public final class PageCheck: NSObject {
             return;
           }
           documentId = reply.document;
+          everCleared = false;
+          retries = 0;
           if (watching) {
-            send(read());
+            send(read(), false);
           } else if (document.readyState === "loading") {
             document.addEventListener("DOMContentLoaded", watch, { once: true });
             parsingTimer = setTimeout(watch, \(Int(timeout * 1000)));
@@ -744,6 +886,8 @@ extension PageCheck: WKScriptMessageHandlerWithReply {
                 return replyHandler(nil, nil)
             }
             let text = PageText(message: body["page"])
+            let inView = body["inView"] as? Bool ?? false
+            let mayFail = body["mayFail"] as? Bool ?? false
             Task { [weak self, weak webView] in
                 guard let self, let webView else { return replyHandler(nil, nil) }
                 let outcome = await self.check(text,
@@ -752,12 +896,16 @@ extension PageCheck: WKScriptMessageHandlerWithReply {
                                                document: document,
                                                revision: revision,
                                                frame: frame,
-                                               frameURL: frameURL)
+                                               frameURL: frameURL,
+                                               inView: inView,
+                                               mayFail: mayFail)
                 switch outcome {
                 case .clear:
                     replyHandler(["verdict": "clear", "revision": revision], nil)
                 case .stale:
                     replyHandler(["verdict": "stale", "revision": revision], nil)
+                case .failed:
+                    replyHandler(["verdict": "failed", "revision": revision], nil)
                 case .hideFrame:
                     replyHandler(["verdict": "blocked", "revision": revision], nil)
                 case .block(let blocked, let reason):

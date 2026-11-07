@@ -39,7 +39,8 @@ final class AllowlistMatcher {
     private let classifier: JSValue?
     private let bundled: [String]
     private var matcher: JSValue?
-    private var flaggedMatcher: JSValue?
+    /// The pages and sites the page classifier flagged this session, kept by `MirlumiAllowlist.createFlags`.
+    private let flags: JSValue?
 
     /// Fails if either script doesn't load: without `searchQuery` open mode couldn't tell a search from a page.
     init?(script: String, classifierScript: String?) {
@@ -59,29 +60,32 @@ final class AllowlistMatcher {
         } else {
             self.classifier = nil
         }
+        guard let flags = api.invokeMethod("createFlags", withArguments: []), flags.isObject else { return nil }
         self.api = api
         self.bundled = bundled
+        self.flags = flags
         update(parentSites: [])
     }
 
-    func update(flaggedSites: [String]) {
-        flaggedMatcher = flaggedSites.isEmpty
-            ? nil
-            : api.invokeMethod("create", withArguments: [[[String](), flaggedSites]])
+    /// Flags the page at `host`, `path` and `query` for `label`. Returns false if its host can't be flagged.
+    func flag(host: String, path: String, query: String, label: String) -> Bool {
+        flags?.invokeMethod("flag", withArguments: [host, path, query, label])?.isString ?? false
     }
 
-    /// Whether the flagged sites cover `host` and `path`, as the parent's sites would.
-    func isFlagged(host: String, path: String) -> Bool {
-        flaggedMatcher?.invokeMethod("allows", withArguments: [host, path])?.toBool() ?? false
+    /// The label the page at `host`, `path` and `query`, or its site, was flagged for, or nil.
+    func flaggedLabel(host: String, path: String, query: String) -> String? {
+        guard let flags, flags.invokeMethod("isEmpty", withArguments: [])?.toBool() == false,
+              let label = flags.invokeMethod("label", withArguments: [host, path, query]), label.isString
+        else { return nil }
+        return label.toString()
     }
 
-    /// Whether `entry` alone covers `host` and `path`.
-    func covers(_ entry: String, host: String, path: String) -> Bool {
-        api.invokeMethod("create", withArguments: [[[String](), [entry]]])?
-            .invokeMethod("allows", withArguments: [host, path])?.toBool() ?? false
+    /// Drops every flag on `entry` and its subdomains.
+    func forgetFlags(_ entry: String) {
+        flags?.invokeMethod("forget", withArguments: [entry])
     }
 
-    /// The search in a DuckDuckGo results address, or nil for any other address.
+    /// The search in a DuckDuckGo or Wikipedia results address, or nil for any other address.
     func searchQuery(_ address: String) -> String? {
         guard let query = classifier?.invokeMethod("searchQuery", withArguments: [address]), query.isString else {
             return nil
@@ -165,9 +169,6 @@ public final class Allowlist {
     private let checkedSearches = NSMapTable<AnyObject, NSURL>.weakToStrongObjects()
     private let pageMarks = NSMapTable<AnyObject, PageMark>.weakToStrongObjects()
     private var storedMode: BrowsingMode
-    /// Sites the page classifier flagged this session, as entries like the parent's, with the label each was flagged
-    /// for. A parent allowing a site clears its entry.
-    private var flaggedSites: [String: String] = [:]
 
     init(store: ParentSiteStore, script: String?, classifierScript: String? = PageClassifier.bundledScript) {
         self.store = store
@@ -214,9 +215,7 @@ public final class Allowlist {
         guard let host = URLComponents(url: url, resolvingAgainstBaseURL: false).flatMap(Self.host(of:)),
               let entry = matcher?.entry(forHost: host)
         else { return nil }
-        if flaggedSites.removeValue(forKey: entry) != nil {
-            matcher?.update(flaggedSites: Array(flaggedSites.keys))
-        }
+        matcher?.forgetFlags(entry)
         if !sites.contains(entry) {
             sites = (sites + [entry]).sorted()
             changed()
@@ -331,9 +330,10 @@ public final class Allowlist {
     }
 
     /// Blocks the page at `url` in `page` after its check: `verdict` flagged it, or the check failed. A reader view
-    /// page is blocked at its article's address. A flagged site stays blocked in every page for the session, until a
-    /// parent allows it, which they can from the blocked page. Returns nil for a clear verdict, unless the site was
-    /// flagged meanwhile, in another page.
+    /// page is blocked at its article's address. A flagged page stays blocked in every page for the session, and so
+    /// does its whole site once its home page or three of its pages are, until a parent allows the site, which they can
+    /// from the blocked page. Returns nil for a clear verdict, unless the page or its site was flagged meanwhile, in
+    /// another page.
     func blockCheckedPage(_ url: URL, in page: AnyObject, verdict: PageVerdict) -> Decision? {
         let target = Self.checkedAddress(of: url)
         switch verdict {
@@ -348,7 +348,7 @@ public final class Allowlist {
         }
     }
 
-    /// After a site was flagged in another page: blocks the document at `url` in `page` if it belongs to a flagged site,
+    /// After a page was flagged in another page: blocks the document at `url` in `page` if it, or its site, is flagged,
     /// as `decide` would now. A reader view page counts by its article. The blocked page and allowed sites stay.
     func blockIfFlagged(_ url: URL, in page: AnyObject) -> Decision? {
         guard checksPages else { return nil }
@@ -389,25 +389,26 @@ public final class Allowlist {
         pageMarks.setObject(PageMark(url: url, needsCheck: needsCheck, isBlockedPage: isBlockedPage), forKey: page)
     }
 
-    /// Marks the site of `url` flagged for the session, as a page check that flagged it does.
+    /// Marks the page at `url` flagged for the session, as a page check that flagged it does, and its whole site once
+    /// its home page or three of its pages are.
     func flag(_ url: URL, label: String) {
-        guard let host = URLComponents(url: url, resolvingAgainstBaseURL: false).flatMap(Self.host(of:)),
-              let entry = matcher?.entry(forHost: host)
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let host = Self.host(of: components)
         else { return }
-        flaggedSites[entry] = label
-        matcher?.update(flaggedSites: Array(flaggedSites.keys))
+        _ = matcher?.flag(host: host,
+                          path: components.percentEncodedPath,
+                          query: components.percentEncodedQuery ?? "",
+                          label: label)
     }
 
-    /// The label the site of `url` was flagged for this session, or nil if it wasn't.
+    /// The label the page at `url`, or its site, was flagged for this session, or nil if neither was.
     private func flaggedLabel(of url: URL) -> String? {
-        guard !flaggedSites.isEmpty, let matcher,
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let host = Self.host(of: components)
         else { return nil }
-        let path = components.percentEncodedPath
-        guard matcher.isFlagged(host: host, path: path) else { return nil }
-        return flaggedSites.keys.sorted().first { matcher.covers($0, host: host, path: path) }
-            .flatMap { flaggedSites[$0] }
+        return matcher?.flaggedLabel(host: host,
+                                     path: components.percentEncodedPath,
+                                     query: components.percentEncodedQuery ?? "")
     }
 
     /// Whether two addresses name the same document: the same but for the fragment.
